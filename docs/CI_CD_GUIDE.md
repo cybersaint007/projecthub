@@ -453,3 +453,23 @@ volumes:
 9. Configure GitHub Secrets via `gh secret set` (see "Setting Up GitHub Secrets via CLI" above)
 10. Ensure tests match actual routes — remove scaffolding tests for routes that don't exist
 11. Test: push a commit, verify CI passes, verify deploy job SSHes in and runs `deploy.sh`
+
+
+### PHP security rebuilds
+
+The Dockerfile upgrades Alpine packages and requires PHP 8.5.12 or later for
+both the CLI and PHP-FPM runtime. A repository lag causes the build
+to fail rather than deploying an older runtime.
+
+Rebuild all PHP services with fresh base images and package indexes:
+
+```sh
+docker compose build --pull --no-cache projecthub projecthub-queue projecthub-scheduler
+docker compose up -d --no-deps projecthub projecthub-queue projecthub-scheduler
+docker compose ps
+docker compose exec -T projecthub php -v
+docker compose exec -T projecthub-queue php -v
+docker compose exec -T projecthub-scheduler php -v
+```
+
+Verify the web healthcheck and queue/scheduler startup logs after deployment.
