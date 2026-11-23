@@ -12,9 +12,11 @@ RUN apk upgrade --no-cache \
     nodejs \
     npm
 
-# Fail closed if the repositories do not yet provide the PHP security release.
-RUN php -r 'exit(version_compare(PHP_VERSION, "8.5.12", ">=") ? 0 : 1);' \
-    && php85 -r 'exit(version_compare(PHP_VERSION, "8.5.12", ">=") ? 0 : 1);'
+# Fail closed if the repositories do not yet provide the security releases.
+RUN php -r 'exit(version_compare(PHP_VERSION, "8.5.13", ">=") ? 0 : 1);' \
+    && php85 -r 'exit(version_compare(PHP_VERSION, "8.5.13", ">=") ? 0 : 1);' \
+    && nginx_version="$(nginx -v 2>&1 | sed 's#^nginx version: nginx/##')" \
+    && php -r 'exit(version_compare($argv[1], "1.30.7", ">=") ? 0 : 1);' "$nginx_version"
 
 # Set working directory
 WORKDIR /var/www/html
