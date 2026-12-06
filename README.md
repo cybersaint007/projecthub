@@ -135,9 +135,9 @@ Full reference: **[docs/AGENT_API.md](docs/AGENT_API.md)**
 
 ## Agent Runner
 
-`scripts/agent-runner.php` polls ProjectHub and dispatches tasks to the `claude` CLI automatically.
+`scripts/agent-runner.php` polls ProjectHub and dispatches tasks to the CLI selected by `AGENT_TYPE` (`claude_code` or `codex`).
 
-**Prerequisites:** Install [Claude Code](https://docs.anthropic.com/en/docs/claude-code/getting-started) so that `claude` is available in your `PATH`.
+**Prerequisites:** Install the CLI for your selected agent: [Claude Code](https://docs.anthropic.com/en/docs/claude-code/getting-started) or [Codex](https://developers.openai.com/codex/cli). The selected command must be available in your `PATH`.
 
 ```bash
 # 1. Configure
@@ -162,10 +162,11 @@ Key config options:
 | `AGENT_TOKEN` | — | Bearer token from `agent_tokens` |
 | `AGENT_PROJECT_ID` | — | Project to pull tasks from |
 | `AGENT_REPO_PATH` | cwd | Git repo the agent works in |
-| `AGENT_TYPE` | `claude_code` | Agent type filter |
+| `AGENT_TYPE` | `claude_code` | Task filter and CLI selection: `claude_code` or `codex` |
 | `AGENT_EPIC_ID` | (all epics) | Restrict to a specific epic |
 | `AGENT_POLL_INTERVAL` | `30` | Seconds between polls when idle |
 | `AGENT_CLAUDE_FLAGS` | `--dangerously-skip-permissions` | Extra flags passed to `claude` |
+| `AGENT_CODEX_FLAGS` | `--approve-for-me` | Extra flags passed to `codex exec` |
 
 You can maintain multiple `.env` files for different projects or repos (e.g. `agent-runner-myproject.env`) and run each from its appropriate directory.
 

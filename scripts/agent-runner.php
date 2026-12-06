@@ -4,7 +4,7 @@
 /**
  * ProjectHub Agent Runner
  *
- * Polls the ProjectHub Agent API for tasks, executes them via the Claude Code CLI,
+ * Polls the ProjectHub Agent API for tasks, executes them via the selected agent CLI,
  * and streams output back as task logs.
  *
  * Usage:
@@ -47,23 +47,30 @@ $config = [
     'poll_interval'       => (int)(getenv('AGENT_POLL_INTERVAL') ?: 30),
     'rate_limit_cooldown' => (int)(getenv('AGENT_RATE_LIMIT_COOLDOWN') ?: 300),
     'dry_run'             => $dryRun,
-    // Extra flags appended to the claude invocation (space-separated)
+    // Extra flags appended to the selected CLI invocation (space-separated)
     'claude_flags'        => getenv('AGENT_CLAUDE_FLAGS') ?: '--dangerously-skip-permissions',
+    'codex_flags'         => getenv('AGENT_CODEX_FLAGS') ?: '--approve-for-me',
 ];
+
+$agentCommands = [
+    'claude_code' => 'claude',
+    'codex'       => 'codex',
+];
+if (!isset($agentCommands[$config['agent_type']])) {
+    fatal("Unsupported AGENT_TYPE: {$config['agent_type']}. Supported types: " . implode(', ', array_keys($agentCommands)));
+}
 
 // Validate repo path
 if (!is_dir($config['repo_path'])) {
     fatal("AGENT_REPO_PATH does not exist: {$config['repo_path']}");
 }
 
-// ─── Locate the claude binary ─────────────────────────────────────────────────
+// ─── Locate the selected agent binary ────────────────────────────────────────
 
-$claudeBin = trim((string)shell_exec('command -v claude 2>/dev/null'));
-if ($claudeBin === '') {
-    fatal(
-        "claude CLI not found in PATH.\n" .
-        "Install Claude Code: https://docs.anthropic.com/en/docs/claude-code/getting-started"
-    );
+$agentCommand = $agentCommands[$config['agent_type']];
+$agentBin = trim((string)shell_exec('command -v ' . escapeshellarg($agentCommand) . ' 2>/dev/null'));
+if ($agentBin === '') {
+    fatal("{$agentCommand} CLI not found in PATH.");
 }
 
 // ─── Signal Handling ──────────────────────────────────────────────────────────
@@ -107,7 +114,7 @@ log_msg("Repo:      {$config['repo_path']}");
 log_msg("API:       {$config['api_base']}");
 log_msg("Dry-run:   " . ($config['dry_run'] ? 'YES' : 'no'));
 log_msg("Once:      " . ($runOnce ? 'YES' : 'no'));
-log_msg("Claude:    {$claudeBin}");
+log_msg("CLI:       {$agentBin}");
 log_msg(str_repeat('-', 60));
 
 // ─── Main Loop ────────────────────────────────────────────────────────────────
@@ -270,14 +277,15 @@ while (true) {
         continue;
     }
 
-    // ── Step 7: Execute Claude CLI ────────────────────────────────────────────
-    log_msg("Executing claude on task #{$taskId}…");
+    // ── Step 7: Execute the selected agent CLI ────────────────────────────────
+    log_msg("Executing {$agentCommand} on task #{$taskId}…");
 
-    ['exit_code' => $exitCode, 'declared_complete' => $agentDeclaredComplete, 'rate_limited' => $rateLimited, 'reset_at' => $resetAt] = executeClaudeTask(
-        claudeBin:   $claudeBin,
+    ['exit_code' => $exitCode, 'declared_complete' => $agentDeclaredComplete, 'rate_limited' => $rateLimited, 'reset_at' => $resetAt] = executeAgentTask(
+        agentBin:   $agentBin,
+        agentType:  $config['agent_type'],
         repoPath:    $config['repo_path'],
         promptFile:  $promptFile,
-        claudeFlags: $config['claude_flags'],
+        agentFlags: $config['agent_type'] === 'codex' ? $config['codex_flags'] : $config['claude_flags'],
         taskId:      $taskId,
         leaseToken:  $leaseToken,
         config:      $config
@@ -327,22 +335,25 @@ while (true) {
 // ─── Functions ────────────────────────────────────────────────────────────────
 
 /**
- * Execute Claude CLI on the given prompt file, streaming output as task logs.
+ * Execute the selected CLI on the given prompt file, streaming output as task logs.
  * Returns ['exit_code' => int, 'declared_complete' => bool].
  */
-function executeClaudeTask(
-    string $claudeBin,
+function executeAgentTask(
+    string $agentBin,
+    string $agentType,
     string $repoPath,
     string $promptFile,
-    string $claudeFlags,
+    string $agentFlags,
     int    $taskId,
     string $leaseToken,
     array  $config
 ): array {
-    // Build the command — claude reads prompt from stdin (temp file)
-    $flagParts = array_filter(array_map('trim', explode(' ', $claudeFlags)));
-    $flagParts = array_merge(['--print'], array_diff($flagParts, ['--print']));
-    $cmd = escapeshellarg($claudeBin) . ' ' . implode(' ', array_map('escapeshellarg', $flagParts));
+    // Both CLIs read the prompt from stdin. Codex needs the "exec -" subcommand.
+    $flagParts = array_filter(array_map('trim', explode(' ', $agentFlags)));
+    $args = $agentType === 'codex'
+        ? array_merge(['exec'], $flagParts, ['-'])
+        : array_merge(['--print'], array_diff($flagParts, ['--print']));
+    $cmd = escapeshellarg($agentBin) . ' ' . implode(' ', array_map('escapeshellarg', $args));
 
     $descriptors = [
         0 => ['file', $promptFile, 'r'],  // stdin: our prompt file (no shell quoting issues)
@@ -353,8 +364,8 @@ function executeClaudeTask(
     $proc = proc_open($cmd, $descriptors, $pipes, $repoPath);
 
     if (!is_resource($proc)) {
-        log_msg("Failed to start claude process.");
-        postLog($config, $taskId, $leaseToken, 'error', "Failed to start claude process.");
+        log_msg("Failed to start {$agentType} process.");
+        postLog($config, $taskId, $leaseToken, 'error', "Failed to start {$agentType} process.");
         return ['exit_code' => 1, 'declared_complete' => false, 'rate_limited' => false, 'reset_at' => null];
     }
 
@@ -408,7 +419,7 @@ function executeClaudeTask(
             if (feof($stream)) {
                 if ($isStdout) {
                     if ($stdoutBuf !== '') {
-                        // Extract only the work log section from Claude's full response.
+                        // Extract only the work log section from the agent's full response.
                         // The footer template always begins with "---\n\n## Work Log Report".
                         // If not found, fall back to posting the full output.
                         $cleaned = stripAnsi(trim($stdoutBuf));
