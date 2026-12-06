@@ -536,7 +536,8 @@ function patchStatus(array $config, int $taskId, string $leaseToken, string $sta
     ]);
 
     if ($resp['error'] || $resp['code'] !== 200) {
-        log_msg("Warning: failed to PATCH status={$status} for task #{$taskId} (HTTP {$resp['code']}): {$resp['error']}");
+        $detail = $resp['error'] ?: ($resp['data']['message'] ?? $resp['data']['error'] ?? $resp['body']);
+        log_msg("Warning: failed to PATCH status={$status} for task #{$taskId} (HTTP {$resp['code']}): {$detail}");
         return false;
     }
     return true;

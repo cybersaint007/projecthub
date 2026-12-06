@@ -62,6 +62,17 @@ class AgentApiTest extends TestCase
         $response->assertJsonPath('task.id', $t1->id);
     }
 
+    public function test_next_task_skips_terminal_statuses_regardless_of_case(): void
+    {
+        Task::factory()->create(['epic_id' => $this->epic->id, 'status' => 'done', 'position' => 1]);
+        Task::factory()->create(['epic_id' => $this->epic->id, 'status' => 'Review', 'position' => 2]);
+        $ready = Task::factory()->create(['epic_id' => $this->epic->id, 'status' => 'ready', 'position' => 3]);
+
+        $response = $this->getJson('/api/agent/projects/' . $this->project->id . '/tasks/next', $this->headers());
+
+        $response->assertOk()->assertJsonPath('task.id', $ready->id);
+    }
+
     public function test_next_task_filters_by_agent_type(): void
     {
         Task::factory()->create(['epic_id' => $this->epic->id, 'status' => 'Ready', 'agent' => 'human', 'position' => 10]);
@@ -238,6 +249,24 @@ class AgentApiTest extends TestCase
             'status' => 'InProgress',
         ], $this->headers());
         $response->assertOk();
+        $this->assertSame('InProgress', $task->fresh()->status);
+    }
+
+    public function test_agent_can_start_task_with_lowercase_todo_status(): void
+    {
+        $task = Task::factory()->create(['epic_id' => $this->epic->id, 'status' => 'todo', 'agent' => 'codex']);
+
+        $claimResponse = $this->postJson('/api/agent/tasks/' . $task->id . '/claim', [
+            'worker_id' => 'w1',
+        ], $this->headers());
+        $leaseToken = $claimResponse->json('lease_token');
+
+        $response = $this->patchJson('/api/agent/tasks/' . $task->id . '/status', [
+            'lease_token' => $leaseToken,
+            'status' => 'InProgress',
+        ], $this->headers());
+
+        $response->assertOk()->assertJsonPath('status', 'InProgress');
         $this->assertSame('InProgress', $task->fresh()->status);
     }
 

@@ -18,16 +18,13 @@ use Illuminate\Support\Str;
 
 class AgentController extends Controller
 {
-    /** Statuses excluded from agent pickup. */
-    private const EXCLUDED_STATUSES = ['Done', 'Review'];
-
     /** Allowed status transitions from agent. */
     private const ALLOWED_STATUS_TRANSITIONS = [
-        'TODO' => ['InProgress'],
-        'Backlog' => ['InProgress'],
-        'Ready' => ['InProgress'],
-        'InProgress' => ['Review', 'Done', 'Backlog'],
-        'Review' => ['InProgress', 'Done'],
+        'todo' => ['InProgress'],
+        'backlog' => ['InProgress'],
+        'ready' => ['InProgress'],
+        'inprogress' => ['Review', 'Done', 'Backlog'],
+        'review' => ['InProgress', 'Done'],
     ];
 
     /** Default lease duration in minutes. */
@@ -58,7 +55,7 @@ class AgentController extends Controller
             ->join('epics', 'epics.id', '=', 'tasks.epic_id')
             ->where('epics.project_id', $project->id)
             ->whereNull('epics.deleted_at')
-            ->whereNotIn('tasks.status', self::EXCLUDED_STATUSES)
+            ->whereIn(DB::raw('LOWER(tasks.status)'), ['todo', 'backlog', 'ready'])
             ->where(function ($q) {
                 $q->whereNull('tasks.leased_until')
                     ->orWhere('tasks.leased_until', '<', now());
@@ -209,7 +206,7 @@ class AgentController extends Controller
             'status' => 'required|string|in:' . implode(',', Task::STATUSES),
         ]);
 
-        $allowed = self::ALLOWED_STATUS_TRANSITIONS[$task->status] ?? [];
+        $allowed = self::ALLOWED_STATUS_TRANSITIONS[strtolower($task->status)] ?? [];
         if (!in_array($data['status'], $allowed, true)) {
             return response()->json([
                 'error' => "Cannot transition from '{$task->status}' to '{$data['status']}'.",
