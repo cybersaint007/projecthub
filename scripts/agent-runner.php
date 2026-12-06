@@ -5,7 +5,7 @@
  * ProjectHub Agent Runner
  *
  * Polls the ProjectHub Agent API for tasks, executes them via the selected agent CLI,
- * and streams output back as task logs.
+ * and records one concise result for each execution.
  *
  * Usage:
  *   php scripts/agent-runner.php [--dry-run] [--once]
@@ -15,6 +15,8 @@
  */
 
 declare(strict_types=1);
+
+require_once __DIR__ . '/agent-runner-summary.php';
 
 // ─── Bootstrap ───────────────────────────────────────────────────────────────
 
@@ -280,26 +282,25 @@ while (true) {
     // ── Step 7: Execute the selected agent CLI ────────────────────────────────
     log_msg("Executing {$agentCommand} on task #{$taskId}…");
 
-    ['exit_code' => $exitCode, 'declared_complete' => $agentDeclaredComplete, 'rate_limited' => $rateLimited, 'reset_at' => $resetAt] = executeAgentTask(
+    ['exit_code' => $exitCode, 'declared_complete' => $agentDeclaredComplete, 'rate_limited' => $rateLimited, 'reset_at' => $resetAt, 'summary' => $summary] = executeAgentTask(
         agentBin:   $agentBin,
         agentType:  $config['agent_type'],
         repoPath:    $config['repo_path'],
         promptFile:  $promptFile,
-        agentFlags: $config['agent_type'] === 'codex' ? $config['codex_flags'] : $config['claude_flags'],
-        taskId:      $taskId,
-        leaseToken:  $leaseToken,
-        config:      $config
+        agentFlags: $config['agent_type'] === 'codex' ? $config['codex_flags'] : $config['claude_flags']
     );
 
-    // ── Step 8: Update status based on exit code + completion marker ─────────
+    // ── Step 8: Record the result while the lease is valid, then update status ──
+    $resultStatus = $exitCode === 0 && $agentDeclaredComplete ? 'Review' : 'Backlog';
+    postLog($config, $taskId, $leaseToken, $resultStatus === 'Review' ? 'info' : 'error',
+        "Result: {$resultStatus} (exit code {$exitCode}; completion " . ($agentDeclaredComplete ? 'declared' : 'not declared') . ").\n{$summary}");
+    patchStatus($config, $taskId, $leaseToken, $resultStatus);
+
     if ($exitCode !== 0) {
-        patchStatus($config, $taskId, $leaseToken, 'Backlog');
         log_msg("Task #{$taskId} moved to Backlog (exit code {$exitCode}).");
     } elseif ($agentDeclaredComplete) {
-        patchStatus($config, $taskId, $leaseToken, 'Review');
         log_msg("Task #{$taskId} moved to Review.");
     } else {
-        patchStatus($config, $taskId, $leaseToken, 'Backlog');
         log_msg("Task #{$taskId} moved to Backlog (agent did not declare COMPLETION: COMPLETE).");
     }
 
@@ -323,6 +324,14 @@ while (true) {
     @unlink($promptFile);
     $inTask = false;
 
+    // Backlog tasks are immediately eligible for the next poll. Stop this
+    // worker after an unsuccessful attempt so it cannot reclaim the same task
+    // indefinitely without any change to the blocker or input.
+    if ($exitCode !== 0 || !$agentDeclaredComplete) {
+        log_msg("Task #{$taskId} needs review before retry. Stopping runner.");
+        exit(1);
+    }
+
     if ($runOnce || $interrupted) {
         log_msg($interrupted ? "Shutdown requested. Exiting." : "--once flag set. Exiting.");
         exit($exitCode === 0 ? 0 : 1);
@@ -335,18 +344,14 @@ while (true) {
 // ─── Functions ────────────────────────────────────────────────────────────────
 
 /**
- * Execute the selected CLI on the given prompt file, streaming output as task logs.
- * Returns ['exit_code' => int, 'declared_complete' => bool].
+ * Execute the selected CLI and return a concise result without posting its output.
  */
 function executeAgentTask(
     string $agentBin,
     string $agentType,
     string $repoPath,
     string $promptFile,
-    string $agentFlags,
-    int    $taskId,
-    string $leaseToken,
-    array  $config
+    string $agentFlags
 ): array {
     // Both CLIs read the prompt from stdin. Codex needs the "exec -" subcommand.
     $flagParts = array_filter(array_map('trim', explode(' ', $agentFlags)));
@@ -365,15 +370,14 @@ function executeAgentTask(
 
     if (!is_resource($proc)) {
         log_msg("Failed to start {$agentType} process.");
-        postLog($config, $taskId, $leaseToken, 'error', "Failed to start {$agentType} process.");
-        return ['exit_code' => 1, 'declared_complete' => false, 'rate_limited' => false, 'reset_at' => null];
+        return ['exit_code' => 1, 'declared_complete' => false, 'rate_limited' => false, 'reset_at' => null,
+            'summary' => "Failed to start {$agentType} process."];
     }
 
     stream_set_blocking($pipes[1], false);
     stream_set_blocking($pipes[2], false);
 
     $stdoutBuf      = '';
-    $stderrBuf      = '';
     $fullStderr     = '';
     $stdoutDone     = false;
     $stderrDone     = false;
@@ -405,41 +409,17 @@ function executeAgentTask(
 
             if ($chunk !== false && $chunk !== '') {
                 if ($isStdout) {
-                    // Accumulate stdout — posted as one entry at EOF so the
-                    // work log is not fragmented into per-line entries.
                     $stdoutBuf .= $chunk;
                 } else {
-                    // Stream stderr line-by-line so errors appear immediately.
-                    $stderrBuf .= $chunk;
                     $fullStderr .= $chunk;
-                    $stderrBuf = flushLinesToLog($config, $taskId, $leaseToken, 'error', $stderrBuf);
                 }
             }
 
             if (feof($stream)) {
                 if ($isStdout) {
-                    if ($stdoutBuf !== '') {
-                        // Extract only the work log section from the agent's full response.
-                        // The footer template always begins with "---\n\n## Work Log Report".
-                        // If not found, fall back to posting the full output.
-                        $cleaned = stripAnsi(trim($stdoutBuf));
-                        $marker = "## Work Log Report";
-                        $pos = strrpos($cleaned, $marker);
-                        $workLog = $pos !== false ? trim(substr($cleaned, $pos)) : $cleaned;
-
-                        // Check for COMPLETION: COMPLETE marker in the output
-                        $declaredComplete = (bool)preg_match('/COMPLETION:\s*COMPLETE\b/i', $cleaned);
-
-                        postLog($config, $taskId, $leaseToken, 'info', $workLog);
-                        $stdoutBuf = '';
-                    }
                     fclose($pipes[1]);
                     $stdoutDone = true;
                 } else {
-                    if ($stderrBuf !== '') {
-                        postLog($config, $taskId, $leaseToken, 'error', stripAnsi($stderrBuf));
-                        $stderrBuf = '';
-                    }
                     fclose($pipes[2]);
                     $stderrDone = true;
                 }
@@ -458,13 +438,18 @@ function executeAgentTask(
 
     $procClose = proc_close($proc);
 
-    // Detect rate/usage limit and parse reset time from stderr
+    $exitCode = $capturedExit ?? $procClose;
+    $stdoutClean = stripAnsi($stdoutBuf);
+    $declaredComplete = (bool)preg_match('/COMPLETION:\s*COMPLETE\b/i', $stdoutClean);
+
+    // Detect rate/usage limit and parse reset time from stderr only when the
+    // agent failed. Successful runs may mention rate limits in their output.
     // Expected format: "You've hit your limit · resets 3am (Asia/Taipei)"
     $stderrClean = stripAnsi($fullStderr);
     $rateLimited = false;
     $resetAt = null;
 
-    if (preg_match('/resets\s+(\d{1,2}(?::\d{2})?\s*[ap]m)\s*\(([^)]+)\)/i', $stderrClean, $m)) {
+    if ($exitCode !== 0 && preg_match('/resets\s+(\d{1,2}(?::\d{2})?\s*[ap]m)\s*\(([^)]+)\)/i', $stderrClean, $m)) {
         $rateLimited = true;
         try {
             $tz = new \DateTimeZone(str_replace('/', '/', trim($m[2])));
@@ -477,33 +462,17 @@ function executeAgentTask(
             // Timezone parse failed — fall back to fixed cooldown
             $resetAt = null;
         }
-    } elseif (preg_match('/hit your limit|rate.?limit|usage.?limit|too many requests|429|overloaded/i', $stderrClean)) {
+    } elseif ($exitCode !== 0 && preg_match('/hit your limit|rate.?limit|usage.?limit|too many requests|429|overloaded/i', $stderrClean)) {
         $rateLimited = true;
     }
 
     return [
-        'exit_code' => $capturedExit ?? $procClose,
+        'exit_code' => $exitCode,
         'declared_complete' => $declaredComplete ?? false,
         'rate_limited' => $rateLimited,
         'reset_at' => $resetAt,
+        'summary' => summarizeExecution($stdoutClean, $stderrClean, $exitCode),
     ];
-}
-
-/**
- * Flush complete newline-delimited lines from a buffer to the task log API.
- * Returns the remaining incomplete line (no trailing newline yet).
- */
-function flushLinesToLog(array $config, int $taskId, string $leaseToken, string $level, string $buf): string
-{
-    while (($nl = strpos($buf, "\n")) !== false) {
-        $line = substr($buf, 0, $nl);
-        $buf  = substr($buf, $nl + 1);
-        $line = stripAnsi($line);
-        if ($line !== '') {
-            postLog($config, $taskId, $leaseToken, $level, $line);
-        }
-    }
-    return $buf;
 }
 
 /**
@@ -511,6 +480,11 @@ function flushLinesToLog(array $config, int $taskId, string $leaseToken, string 
  */
 function postLog(array $config, int $taskId, string $leaseToken, string $level, string $message): void
 {
+    // Laravel's required validation rejects whitespace-only messages.
+    if (trim($message) === '') {
+        return;
+    }
+
     $url  = "{$config['api_base']}/api/agent/tasks/{$taskId}/logs";
     $resp = apiRequest('POST', $url, $config, [
         'lease_token' => $leaseToken,
@@ -520,7 +494,11 @@ function postLog(array $config, int $taskId, string $leaseToken, string $level, 
 
     if ($resp['error'] || $resp['code'] !== 201) {
         // Don't crash — just emit a local warning
-        log_msg("Warning: failed to post log (HTTP {$resp['code']}): {$resp['error']}");
+        $detail = $resp['error'] ?: ($resp['data']['message'] ?? $resp['data']['error'] ?? $resp['body']);
+        if (isset($resp['data']['errors']) && is_array($resp['data']['errors'])) {
+            $detail .= ' — ' . json_encode($resp['data']['errors'], JSON_UNESCAPED_UNICODE);
+        }
+        log_msg("Warning: failed to post log for task #{$taskId} (HTTP {$resp['code']}): {$detail}");
     }
 }
 
@@ -567,14 +545,25 @@ function apiRequest(string $method, string $url, array $config, ?array $data = n
 
     $method = strtoupper($method);
 
+    try {
+        // CLI output can contain malformed UTF-8. Substituting bad bytes keeps
+        // a valid JSON body instead of silently sending an empty POST body.
+        $jsonBody = $data !== null
+            ? json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR)
+            : '{}';
+    } catch (JsonException $e) {
+        curl_close($ch);
+        return ['code' => 0, 'body' => '', 'data' => null, 'error' => 'JSON encoding failed: ' . $e->getMessage()];
+    }
+
     if ($method === 'POST') {
         $headers[] = 'Content-Type: application/json';
         curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $data !== null ? json_encode($data) : '{}');
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $jsonBody);
     } elseif ($method === 'PATCH') {
         $headers[] = 'Content-Type: application/json';
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PATCH');
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $data !== null ? json_encode($data) : '{}');
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $jsonBody);
     }
 
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);

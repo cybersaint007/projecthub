@@ -136,6 +136,7 @@ Full reference: **[docs/AGENT_API.md](docs/AGENT_API.md)**
 ## Agent Runner
 
 `scripts/agent-runner.php` polls ProjectHub and dispatches tasks to the CLI selected by `AGENT_TYPE` (`claude_code` or `codex`).
+After each execution, it writes one task log with the result and a capped Work Log Report. Live CLI output is not stored as task logs.
 
 **Prerequisites:** Install the CLI for your selected agent: [Claude Code](https://docs.anthropic.com/en/docs/claude-code/getting-started) or [Codex](https://developers.openai.com/codex/cli). The selected command must be available in your `PATH`.
 
