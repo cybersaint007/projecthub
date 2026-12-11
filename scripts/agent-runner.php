@@ -269,10 +269,15 @@ while (true) {
     }
 
     // ── Step 5: Write prompt to temp file ────────────────────────────────────
+    $promptContent .= <<<'MD'
+
+
+Use the following format for your final Work Log Report. Under `## What was done`, describe the changes actually made and the verification results. Under `## Next steps`, list remaining work, blockers, or specific reviewer checks. If no follow-up is needed, say so explicitly. Put your completion marker (`COMPLETION: COMPLETE` or `COMPLETION: INCOMPLETE`) on the last line by itself.
+MD;
     $promptFile = sys_get_temp_dir() . "/ph_task_{$taskId}.md";
     if (file_put_contents($promptFile, $promptContent) === false) {
         log_msg("Failed to write prompt file: {$promptFile}");
-        postLog($config, $taskId, $leaseToken, 'error', "Agent runner failed to write prompt file.");
+        postLog($config, $taskId, $leaseToken, 'error', "What was done\nThe task did not start because the runner could not write the prompt.\n\nNext steps\nCheck the runner's temporary directory and retry the task.");
         patchStatus($config, $taskId, $leaseToken, 'Ready');
         $inTask = false;
         sleep(5);
@@ -292,8 +297,14 @@ while (true) {
 
     // ── Step 8: Record the result while the lease is valid, then update status ──
     $resultStatus = $exitCode === 0 && $agentDeclaredComplete ? 'Review' : 'Backlog';
-    postLog($config, $taskId, $leaseToken, $resultStatus === 'Review' ? 'info' : 'error',
-        "Result: {$resultStatus} (exit code {$exitCode}; completion " . ($agentDeclaredComplete ? 'declared' : 'not declared') . ").\n{$summary}");
+    $completion = $agentDeclaredComplete ? 'The agent declared completion.' : 'The agent did not declare completion.';
+    postLog(
+        $config,
+        $taskId,
+        $leaseToken,
+        $resultStatus === 'Review' ? 'info' : 'error',
+        "{$summary}\n\nRun result: {$resultStatus} ({$agentCommand}, exit code {$exitCode}). {$completion}"
+    );
     patchStatus($config, $taskId, $leaseToken, $resultStatus);
 
     if ($exitCode !== 0) {
@@ -353,25 +364,37 @@ function executeAgentTask(
     string $promptFile,
     string $agentFlags
 ): array {
-    // Both CLIs read the prompt from stdin. Codex needs the "exec -" subcommand.
-    $flagParts = array_filter(array_map('trim', explode(' ', $agentFlags)));
-    $args = $agentType === 'codex'
-        ? array_merge(['exec'], $flagParts, ['-'])
-        : array_merge(['--print'], array_diff($flagParts, ['--print']));
-    $cmd = escapeshellarg($agentBin) . ' ' . implode(' ', array_map('escapeshellarg', $args));
-
+    // Codex can write the final answer separately from its CLI output. Claude
+    // print mode writes the answer to stdout.
+    $codex = $agentType === 'codex';
+    $answerFile = $codex ? tmpfile() : null;
+    $flags = preg_split('/\s+/', trim($agentFlags), -1, PREG_SPLIT_NO_EMPTY);
     $descriptors = [
         0 => ['file', $promptFile, 'r'],  // stdin: our prompt file (no shell quoting issues)
         1 => ['pipe', 'w'],               // stdout
         2 => ['pipe', 'w'],               // stderr
     ];
 
-    $proc = proc_open($cmd, $descriptors, $pipes, $repoPath);
+    if ($answerFile === false) {
+        $proc = false;
+        $startError = 'The runner could not create a temporary file for the Codex final answer.';
+    } else {
+        $answerPath = $codex ? stream_get_meta_data($answerFile)['uri'] : null;
+        $command = $codex
+            ? [$agentBin, 'exec', ...$flags, '--output-last-message', $answerPath, '-']
+            : [$agentBin, '--print', ...array_values(array_diff($flags, ['--print']))];
+        $proc = proc_open($command, $descriptors, $pipes, $repoPath);
+        $startError = "The runner could not start the {$agentType} CLI.";
+    }
 
     if (!is_resource($proc)) {
-        log_msg("Failed to start {$agentType} process.");
-        return ['exit_code' => 1, 'declared_complete' => false, 'rate_limited' => false, 'reset_at' => null,
-            'summary' => "Failed to start {$agentType} process."];
+        return [
+            'exit_code' => 1,
+            'declared_complete' => false,
+            'rate_limited' => false,
+            'reset_at' => null,
+            'summary' => "What was done\nThe task did not start. {$startError}\n\nNext steps\nCheck the runner setup and retry the task.",
+        ];
     }
 
     stream_set_blocking($pipes[1], false);
@@ -440,7 +463,11 @@ function executeAgentTask(
 
     $exitCode = $capturedExit ?? $procClose;
     $stdoutClean = stripAnsi($stdoutBuf);
-    $declaredComplete = (bool)preg_match('/COMPLETION:\s*COMPLETE\b/i', $stdoutClean);
+    $answer = $stdoutClean;
+    if ($codex) {
+        $answer = stripAnsi((string) file_get_contents($answerPath));
+        fclose($answerFile);
+    }
 
     // Detect rate/usage limit and parse reset time from stderr only when the
     // agent failed. Successful runs may mention rate limits in their output.
@@ -466,13 +493,20 @@ function executeAgentTask(
         $rateLimited = true;
     }
 
+    $recovery = null;
+    if ($exitCode !== 0) {
+        if (preg_match('/^Failed to authenticate: OAuth session expired and could not be refreshed[ \t]*\r?$/mi', $stdoutClean . "\n" . $stderrClean)) {
+            $recovery = "The agent's OAuth session expired. Sign in again before retrying.";
+        } elseif ($rateLimited) {
+            $recovery = 'The agent reached a rate or usage limit. Retry after the cooldown.';
+        }
+    }
+
     return [
         'exit_code' => $exitCode,
-        'declared_complete' => $declaredComplete ?? false,
         'rate_limited' => $rateLimited,
         'reset_at' => $resetAt,
-        'summary' => summarizeExecution($stdoutClean, $stderrClean, $exitCode),
-    ];
+    ] + summarizeExecution($answer, $recovery);
 }
 
 /**
